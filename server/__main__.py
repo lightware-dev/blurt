@@ -14,10 +14,19 @@ import os
 import argparse
 from pathlib import Path
 
-import uvicorn
+# Let the CUDA caching allocator hand partly used segments back to the driver.
+# Without it, a 4-bit Whisper model leaves ~0.75 GB reserved after an idle park
+# (and ~0.35 GB more while serving), because the packed weights share segments
+# with small allocations that outlive them. Must be set before torch makes its
+# first CUDA allocation, hence here, before anything imports torch. setdefault,
+# so an explicit PYTORCH_CUDA_ALLOC_CONF still wins.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
-from server import app as app_module
-from server.engine import ENGINES, create_asr, resolve_engine
+import uvicorn  # noqa: E402
+
+from server import app as app_module  # noqa: E402
+from server import idle  # noqa: E402
+from server.engine import ENGINES, create_asr, resolve_engine  # noqa: E402
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -65,6 +74,7 @@ def main():
 
     if not args.no_preload:
         asr.load()  # pay the load once, up front
+        idle.warm_up(asr)  # and the first decode's slow kernel set-up with it
 
     # certs/ next to the source tree by default. BLURT_CERT_DIR moves it, which
     # is what the container uses: it runs unprivileged and /app is read-only to

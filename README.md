@@ -85,7 +85,9 @@ with [`scripts/ws_client_test.py`](#validate-without-a-client).
   session length, and every decode sees full segment context for low WER.
 - **VRAM optimizations:** bf16 weights loaded straight to the GPU, `torch.inference_mode`,
   `MAX_SEGMENT_S` caps an unbroken utterance, and CUDA cache is released after long
-  segments so peak memory doesn't stick.
+  segments so peak memory doesn't stick. After 5 idle minutes the weights leave
+  the GPU and come back in ~0.2 s when a client connects — see
+  [Idle](#idle--giving-the-vram-back).
 
 ## Server — `blurtd` (Linux + GPU)
 
@@ -314,6 +316,35 @@ Config (env or `.env`, all optional): `BLURT_ASR_ENGINE`, `PARAKEET_DTYPE`, `PAR
 `VAD_THRESHOLD`, `VAD_PREROLL_MS`, `VAD_HANGOVER_MS`, `LOG_STATS`. See `.env.example`.
 `LOG_STATS` (default on) logs per-dictation metadata — packet count, bytes,
 audio duration, segments — never transcript text; set `LOG_STATS=0` to silence it.
+
+### Idle — giving the VRAM back
+
+A dictation server is idle most of the day. After `BLURT_IDLE_UNLOAD_S` seconds
+without a decode (default `300`), blurtd *parks* the model: the weights move to
+host RAM and VRAM drops to the CUDA context. When a client connects — a
+WebSocket, a Wyoming dictation, a `/v1` upload — they go back to the GPU before
+its first words are decoded. Clients see no difference: a parked server reports
+`ready`, and the first partial arrives as fast as it does on a warm one.
+
+Measured on an RTX 5090 (`nvidia-smi`, per process):
+
+| | VRAM while serving | VRAM parked | Restore |
+| --- | --- | --- | --- |
+| Parakeet bf16 | 1.96 GB | 0.75 GB | 0.20 s |
+| Whisper turbo nf4 | 1.28 GB | 0.77 GB | 0.30 s |
+
+What stays is the CUDA context (~0.6 GB), which only ending the process frees.
+That isn't worth doing: a fresh process takes 25–35 s to give its first
+transcript, which is no way to answer a hotkey. A parked model takes up host RAM
+instead (~1.1 GB for Parakeet bf16, ~0.5 GB for nf4). Nothing touches that memory
+while parked, so the kernel can swap it out. Parakeet's nvfp4 is the exception:
+it is dropped outright and reloaded (~15 s), because its quantized layers have
+not been verified to survive the move. `BLURT_IDLE_UNLOAD_S=0` keeps the model
+on the GPU for good.
+
+Start-up also runs one silent decode before it starts listening. The first
+decode in a new process is the slow one, 11–16 s while CUDA loads its kernels, and
+without the warm-up that wait landed on the first dictation after every restart.
 
 ### Docker
 
@@ -580,7 +611,7 @@ parts build independently: `server/` (Python), `clients/mac/` (Swift), and
 ## Files
 
 ```
-server/            streaming server (app, engine, asr/whisper, vad, pcm, openai_api, wyoming)
+server/            streaming server (app, engine, asr/whisper, idle, vad, pcm, openai_api, wyoming)
 clients/mac/       Swift menu-bar app + build-app.sh + notarize.sh
 clients/windows/   .NET 8 / WPF tray app + Blurt.csproj
 www/               marketing site (Next.js) for blurtvoice.com

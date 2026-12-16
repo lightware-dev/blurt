@@ -59,6 +59,7 @@ without it in mind.
 
 from __future__ import annotations
 
+import gc
 import os
 import time
 import threading
@@ -169,14 +170,26 @@ class WhisperASR:
         self.multilingual = not self.model_name.endswith(".en")
         self._model = None
         self._processor = None
-        self._lock = threading.Lock()
+        # Reentrant because transcribe() holds it across its own load(), so an
+        # idle park() can never drop the weights between the two.
+        self._lock = threading.RLock()
         self.dtype = None
         self._torch = None
+        # Parked: weights moved off the GPU after an idle spell (see park()).
+        self._parked = False
+        # time.monotonic() of the last decode, or of the last time a client
+        # announced itself (server/idle.py). The idle monitor parks off this.
+        self.last_used = 0.0
 
     @property
     def is_loaded(self) -> bool:
         """True once the model is resident and decodes will not block on a load."""
-        return self._model is not None
+        return self._model is not None and not self._parked
+
+    @property
+    def is_parked(self) -> bool:
+        """True while idle-parked: off the GPU, and the next load() restores it."""
+        return self._parked
 
     @property
     def description(self) -> str:
@@ -285,8 +298,17 @@ class WhisperASR:
         )
 
     def load(self):
-        if self._model is not None:
-            return self._model
+        with self._lock:
+            if self._parked:
+                t0 = time.time()
+                self._model.to("cuda")
+                self._parked = False
+                print(f"[asr] restored to the GPU in {time.time()-t0:.2f}s", flush=True)
+            if self._model is not None:
+                return self._model
+            return self._load()
+
+    def _load(self):
         import torch
         from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
@@ -324,7 +346,8 @@ class WhisperASR:
                 self.model_name, torch_dtype=dtype, **kwargs)
         if quantized:
             # Params are uint8 blocks now, so the dtype check below cannot apply,
-            # and .to() on a 4-bit model raises — device_map already placed it.
+            # and a .to(dtype) cast on a 4-bit model raises — device_map already
+            # placed it. (Device moves are fine; park() relies on them.)
             if not any(getattr(p, "quant_state", None) is not None
                        for p in model.parameters()):
                 raise RuntimeError(
@@ -365,8 +388,7 @@ class WhisperASR:
         """Decode a mono float32 16 kHz array to text. Returns '' for empty/silent input."""
         if audio_f32 is None or len(audio_f32) == 0:
             return ""
-        model = self.load()
-        torch = self._torch
+        self.last_used = time.monotonic()
         audio = np.ascontiguousarray(audio_f32, dtype=np.float32)
         # Past the encoder's 30 s window, transformers decodes sequentially:
         # window, stitch, repeat, using each window's timestamps to find the next
@@ -375,22 +397,25 @@ class WhisperASR:
         # shapes of processor call. Short audio keeps the plain one, which pads to
         # exactly the 3000 mel frames the single-pass encoder expects.
         long_form = len(audio) > CHUNK_S * SAMPLE_RATE
-        kwargs = {}
-        if self.multilingual:
-            # An English-only checkpoint has no language or task tokens at all and
-            # raises if handed either; the multilingual ones need the task token,
-            # and take the language only when it is pinned (else they detect it).
-            kwargs["task"] = self.task
-            if self.language:
-                kwargs["language"] = self.language
-        if long_form:
-            kwargs["return_timestamps"] = True
-            # Each window is otherwise primed with the previous window's text,
-            # which turns one bad transcription into a repeating loop that eats
-            # the rest of the dictation.
-            kwargs["condition_on_prev_tokens"] = False
-
         with self._lock:
+            model = self.load()
+            torch = self._torch
+            # Built after load(): the checkpoint's own multilingual flag, which
+            # load() reads, beats the name-based guess made before the weights.
+            kwargs = {}
+            if self.multilingual:
+                # An English-only checkpoint has no language or task tokens at all and
+                # raises if handed either; the multilingual ones need the task token,
+                # and take the language only when it is pinned (else they detect it).
+                kwargs["task"] = self.task
+                if self.language:
+                    kwargs["language"] = self.language
+            if long_form:
+                kwargs["return_timestamps"] = True
+                # Each window is otherwise primed with the previous window's text,
+                # which turns one bad transcription into a repeating loop that eats
+                # the rest of the dictation.
+                kwargs["condition_on_prev_tokens"] = False
             if long_form:
                 inputs = self._processor(
                     audio, sampling_rate=SAMPLE_RATE, return_tensors="pt",
@@ -404,7 +429,36 @@ class WhisperASR:
             with torch.inference_mode():
                 ids = model.generate(**inputs, **kwargs)
             text = self._processor.batch_decode(ids, skip_special_tokens=True)
+            self.last_used = time.monotonic()
         return (text[0] if text else "").strip()
+
+    def park(self, unused_since: float | None = None) -> bool:
+        """Free the VRAM the weights hold, keeping them quick to bring back.
+
+        Called by the idle monitor (server/idle.py). The weights move to host
+        RAM, and load() moves them back in 0.1-0.2 s (RTX 5090), which the
+        server starts the moment a client connects. Dropping them instead would
+        give that RAM back too, but costs ~3 s to restore for nf4 — from_pretrained
+        quantizes again on every load — and pushes the first partial back by as
+        much. The parked copy is cold memory the kernel can swap out.
+
+        `unused_since` makes the check atomic with decodes: if anything used the
+        model after that moment, it is not idle after all and nothing happens.
+        Returns whether it parked. The CUDA context itself (~0.6 GB) stays; only
+        ending the process frees that.
+        """
+        with self._lock:
+            if self._model is None or self._parked:
+                return False
+            if unused_since is not None and self.last_used > unused_since:
+                return False
+            # Works for the 4-bit model too: bitsandbytes moves the packed
+            # weights and their quantization state together.
+            self._model.to("cpu")
+            self._parked = True
+            gc.collect()
+            self.release_cache()
+            return True
 
     def release_cache(self):
         """Return cached CUDA blocks to the driver so peak VRAM doesn't stick.
