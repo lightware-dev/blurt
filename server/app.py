@@ -58,6 +58,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from server.asr import SAMPLE_RATE
+from server import idle
 from server.engine import create_asr
 from server.pcm import PcmConverter, UnsupportedFormat
 
@@ -111,6 +112,10 @@ STOP_TIMEOUT_S = float(os.getenv("STOP_TIMEOUT_S", "60"))
 # than realtime (or a decode that stalls) would otherwise grow this without
 # bound; at ~32 KB/s of PCM this is several minutes of backlog.
 MAX_QUEUED_FRAMES = int(os.getenv("MAX_QUEUED_FRAMES", "4096"))
+# Seconds without a decode before the model is parked off the GPU to give the
+# VRAM back; the next client to connect brings it back (see server/idle.py).
+# 0 keeps it resident for good.
+IDLE_UNLOAD_S = float(os.getenv("BLURT_IDLE_UNLOAD_S", "300"))
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -140,7 +145,9 @@ def server_info() -> dict:
         "server": "blurtd",
         "version": SERVER_VERSION,
         "model": asr.model_name,
-        "state": "ready" if asr.is_loaded else "loading",
+        # A parked model is "ready": it is back on the GPU within a second or so
+        # of being asked, long before a client could act on "loading".
+        "state": "ready" if asr.is_loaded or asr.is_parked else "loading",
         "audio": {"rate": SAMPLE_RATE, "width": 2, "channels": 1},
         "stop_timeout_s": STOP_TIMEOUT_S,
     }
@@ -210,6 +217,7 @@ class Session:
         if self.running:
             _log("start during an active dictation — superseding it")
             self.abort()
+        idle.wake()   # Wyoming reaches us only through here, so wake here too
         from server.vad import SileroVAD
         self.vad = SileroVAD(threshold=VAD_THRESHOLD,
                              preroll_ms=VAD_PREROLL_MS, hangover_ms=VAD_HANGOVER_MS)
@@ -444,6 +452,7 @@ class Session:
 
 @asynccontextmanager
 async def _lifespan(app: FastAPI):
+    idle_task = asyncio.create_task(idle.monitor(IDLE_UNLOAD_S)) if IDLE_UNLOAD_S > 0 else None
     wyoming_server = None
     if WYOMING_PORT:
         try:
@@ -459,6 +468,8 @@ async def _lifespan(app: FastAPI):
                   f"{WYOMING_HOST}:{WYOMING_PORT} ({e})", flush=True)
             wyoming_server = None
     yield
+    if idle_task is not None:
+        idle_task.cancel()
     if wyoming_server is not None:
         wyoming_server.close()
         try:
@@ -531,6 +542,9 @@ async def ws_endpoint(ws: WebSocket):
         await ws.close(code=1008)
         return
     await ws.accept()
+    # Restore a parked model now, while the client is still getting ready to
+    # stream, rather than when its first segment needs decoding.
+    idle.wake()
     await send_json(ws, server_info())
 
     async def emit(payload: dict):

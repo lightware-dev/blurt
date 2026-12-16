@@ -38,6 +38,8 @@ services:
     #                              other; see WHISPER_MODEL, WHISPER_DTYPE,
     #                              WHISPER_LANGUAGE, WHISPER_TASK)
     #   AUTH_TOKEN=changeme        require ?token=… on the ws connection
+    #   BLURT_IDLE_UNLOAD_S=300    idle seconds before the model leaves the GPU
+    #                              (back on the next connection); 0 = never
     #   WYOMING_PORT=10300         enable the Wyoming (Home Assistant STT) listener
     #   HOST=…  PORT=…             move the bind (the published port above is
     #                              fixed at 25878, so change both together)

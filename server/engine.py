@@ -16,12 +16,17 @@ is four calls wide and an ABC would be more ceremony than contract:
     engine / model_name / description / attribution / languages / model_version
     precision, dtype                 what the weights are in
     is_loaded                        resident yet?
-    load()                           idempotent; raises with an actionable message
+    load()                           idempotent; raises with an actionable message;
+                                     also restores a parked model
     transcribe(float32 16 kHz) -> str
     release_cache()                  hand cached CUDA blocks back to the driver
+    park(unused_since) -> bool       idle: free the weights' VRAM (server/idle.py)
+    is_parked                        parked, and load() will bring it back quickly
+    last_used                        time.monotonic() of the last use
 
 `transcribe` is synchronous and internally locked; callers run it in a worker
-thread. Anything added here has to exist on both engines — the callers have no
+thread. It holds the lock across its own load(), and park() takes the same
+lock, so a park can never land in the middle of a decode. Anything added here has to exist on both engines — the callers have no
 way to ask which one they are holding.
 """
 

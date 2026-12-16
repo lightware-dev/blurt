@@ -29,6 +29,7 @@ and not from a cast — see server/nvfp4.py.
 
 from __future__ import annotations
 
+import gc
 import os
 import time
 import threading
@@ -136,14 +137,27 @@ class ParakeetASR:
         # already carries it, so switching would mean reloading anyway.
         self.precision = resolve_precision(precision or os.getenv("PARAKEET_DTYPE"))
         self._model = None
-        self._lock = threading.Lock()
+        # Reentrant because transcribe() holds it across its own load(), so that
+        # an idle park() can never slip in between the two and pull the weights
+        # off the GPU mid-decode.
+        self._lock = threading.RLock()
         self.dtype = None
         self._torch = None
+        # Parked: weights moved off the GPU after an idle spell (see park()).
+        self._parked = False
+        # time.monotonic() of the last decode, or of the last time a client
+        # announced itself (server/idle.py). The idle monitor parks off this.
+        self.last_used = 0.0
 
     @property
     def is_loaded(self) -> bool:
         """True once the model is resident and decodes will not block on a load."""
-        return self._model is not None
+        return self._model is not None and not self._parked
+
+    @property
+    def is_parked(self) -> bool:
+        """True while idle-parked: off the GPU, and the next load() restores it."""
+        return self._parked
 
     @property
     def description(self) -> str:
@@ -173,8 +187,14 @@ class ParakeetASR:
         return torch.float16 if self.precision == "fp16" else torch.bfloat16
 
     def load(self):
-        if self._model is not None:
-            return self._model
+        with self._lock:
+            if self._parked:
+                return self._unpark()
+            if self._model is not None:
+                return self._model
+            return self._load()
+
+    def _load(self):
         import torch
         import nemo.collections.asr as nemo_asr
 
@@ -294,14 +314,56 @@ class ParakeetASR:
         """Decode a mono float32 16 kHz array to text. Returns '' for empty/silent input."""
         if audio_f32 is None or len(audio_f32) == 0:
             return ""
-        model = self.load()
+        self.last_used = time.monotonic()
         audio = np.ascontiguousarray(audio_f32, dtype=np.float32)
         with self._lock:
+            model = self.load()
             # inference_mode drops autograd bookkeeping — lower activation VRAM than
             # no_grad. NeMo 2.x accepts a list of numpy arrays directly (no temp wav).
             with self._torch.inference_mode():
                 result = model.transcribe([audio], batch_size=1, verbose=False)
+            self.last_used = time.monotonic()
         return _extract_text(result)
+
+    def park(self, unused_since: float | None = None) -> bool:
+        """Free the VRAM the weights hold, keeping them quick to bring back.
+
+        Called by the idle monitor (server/idle.py). bf16/fp16 weights move to
+        host RAM: restoring them is a 0.1-0.2 s copy, where a fresh restore_from
+        unpacks the .nemo again and takes ~15 s. nvfp4 is dropped outright and
+        reloaded instead — it is the option for cards short of memory, and its
+        modelopt-quantized layers have not been verified to survive a device
+        round trip.
+
+        `unused_since` makes the check atomic with decodes: if anything used the
+        model after that moment, it is not idle after all and nothing happens.
+        Returns whether it parked. The CUDA context itself (~0.6 GB) stays; only
+        ending the process frees that.
+        """
+        with self._lock:
+            if self._model is None or self._parked:
+                return False
+            if unused_since is not None and self.last_used > unused_since:
+                return False
+            if self.precision == "nvfp4":
+                self._model = None
+            else:
+                self._model.to("cpu")
+            self._parked = True
+            gc.collect()
+            self.release_cache()
+            return True
+
+    def _unpark(self):
+        """Bring a parked model back onto the GPU. Caller holds the lock."""
+        t0 = time.time()
+        if self._model is None:     # nvfp4 was dropped, not moved
+            model = self._load()
+        else:
+            model = self._model.to("cuda")
+        self._parked = False
+        print(f"[asr] restored to the GPU in {time.time()-t0:.2f}s", flush=True)
+        return model
 
     def release_cache(self):
         """Return cached CUDA blocks to the driver so peak VRAM doesn't stick.

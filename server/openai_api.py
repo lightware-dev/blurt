@@ -250,6 +250,10 @@ async def transcriptions(
     if response_format not in ("json", "text", "srt", "vtt", "verbose_json"):
         return _error(400, f"Unsupported response_format: {response_format!r}")
 
+    # Restore a parked model while the upload is read and decoded, not after.
+    from server import idle
+    idle.wake()
+
     data = await file.read()
     if not data:
         return _error(400, "Empty file.")

@@ -182,7 +182,9 @@ Asks for a fresh `info` (e.g. to poll whether the model finished loading).
   protocol is identical either way, and a client should not switch on it.
 - `state` — `ready` when the model is loaded, `loading` before that (first
   dictation will stall until loading finishes; the clients show "Loading
-  model…").
+  model…"). A model parked off the GPU after an idle spell also reports
+  `ready`: connecting starts its restore, which finishes (~0.2 s) before the
+  first decode needs it.
 - `audio` — the server's canonical format (what you get if you declare
   nothing).
 - `stop_timeout_s` — this server's `STOP_TIMEOUT_S`: the longest it will take to

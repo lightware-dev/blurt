@@ -63,9 +63,22 @@ class FakeASR:
     model_version = "0"
     precision = "bf16"
     fail = False
+    parked = False
+    last_used = 0.0
+    loads = 0           # how many times load() did real work (restores)
 
     @property
     def is_loaded(self) -> bool:
+        return not self.parked
+
+    @property
+    def is_parked(self) -> bool:
+        return self.parked
+
+    def park(self, unused_since=None) -> bool:
+        if self.parked or (unused_since is not None and self.last_used > unused_since):
+            return False
+        self.parked = True
         return True
 
     def transcribe(self, audio_f32) -> str:
@@ -73,6 +86,9 @@ class FakeASR:
             raise RuntimeError("CUDA out of memory (simulated)")
         if len(audio_f32) == 0:   # matches ParakeetASR: nothing in, nothing out
             return ""
+        import time as _t
+        self.load()
+        self.last_used = _t.monotonic()
         n = max(1, int(len(audio_f32) / SR / 0.5))
         return " ".join(f"w{i}" for i in range(n))
 
@@ -80,6 +96,9 @@ class FakeASR:
         pass
 
     def load(self):
+        if self.parked:
+            self.parked = False
+            self.loads += 1
         return self
 
 
@@ -1116,7 +1135,8 @@ async def suite_engine(_app):
         # other doesn't is a runtime AttributeError in whichever listener reads it.
         surface = ("engine", "model_name", "description", "attribution", "languages",
                    "model_version", "precision", "dtype", "is_loaded", "load",
-                   "transcribe", "release_cache", "torch_dtype")
+                   "transcribe", "release_cache", "torch_dtype",
+                   "park", "is_parked", "last_used")
         engines = [parakeet.ParakeetASR(), whisper.WhisperASR()]
         missing = {f"{e.engine}.{a}" for e in engines for a in surface if not hasattr(e, a)}
         check("engines expose the same surface", not missing, detail=str(sorted(missing)))
@@ -1243,9 +1263,116 @@ async def suite_engine(_app):
         importlib.reload(engine)
 
 
+async def suite_idle(app):
+    """Idle parking: VRAM goes back after a quiet spell and returns on demand.
+
+    The engines' own park() is exercised with stand-in models (no torch, no
+    GPU) for the parts that decide correctness — the idle check is atomic with
+    decodes and a parked engine restores itself — then the monitor and the
+    wake-on-connect path run against the real server.
+    """
+    import time
+    import websockets
+    import server.asr as parakeet
+    import server.whisper as whisper
+    from server import idle
+
+    # --- Parakeet parks by moving the weights off the GPU and back
+    class _Model:
+        def __init__(self):
+            self.device = "cuda"
+
+        def to(self, device):
+            self.device = device
+            return self
+
+    pk = parakeet.ParakeetASR(precision="bf16")
+    pk._model = _Model()
+    pk.last_used = 100.0
+    check("park refuses a model used since the cutoff",
+          pk.park(unused_since=50.0) is False and pk.is_loaded and not pk.is_parked)
+    check("parakeet park moves weights to host RAM",
+          pk.park(unused_since=150.0) is True and pk.is_parked and not pk.is_loaded
+          and pk._model.device == "cpu")
+    check("parking twice is a no-op", pk.park() is False)
+    pk.load()
+    check("parakeet load() restores to the GPU",
+          pk.is_loaded and not pk.is_parked and pk._model.device == "cuda")
+
+    # nvfp4 drops rather than moves; load() then takes the full path.
+    pk4 = parakeet.ParakeetASR(precision="nvfp4")
+    pk4._model = _Model()
+    check("nvfp4 park drops the weights", pk4.park() and pk4._model is None and pk4.is_parked)
+
+    # --- Whisper parks the same way
+    wh = _rigged_whisper(whisper.WhisperASR(model="openai/whisper-large-v3-turbo"))
+    wh._model = _Model()
+    wh._torch = None   # the rigged torch has no .cuda for release_cache
+    check("whisper park moves weights to host RAM",
+          wh.park() is True and wh.is_parked and not wh.is_loaded
+          and wh._model.device == "cpu")
+    check("whisper parking twice is a no-op", wh.park() is False)
+    wh.load()
+    check("whisper load() restores to the GPU",
+          wh.is_loaded and not wh.is_parked and wh._model.device == "cuda")
+
+    # --- the monitor parks an idle engine, and a connection brings it back
+    saved = app.IDLE_UNLOAD_S
+    app.IDLE_UNLOAD_S = 0.3               # polls every 1 s, the floor
+    app.asr.parked, app.asr.loads, app.asr.last_used = False, 0, 0.0
+    try:
+        async with running_server(app.app, WS_PORT):
+            deadline = time.monotonic() + 5
+            while not app.asr.parked and time.monotonic() < deadline:
+                await asyncio.sleep(0.1)
+            check("idle monitor parks an unused model", app.asr.parked)
+
+            async with websockets.connect(f"ws://127.0.0.1:{WS_PORT}/ws") as ws:
+                info = json.loads(await ws.recv())
+                check("a parked model still reports ready", info["state"] == "ready")
+                deadline = time.monotonic() + 2
+                while app.asr.parked and time.monotonic() < deadline:
+                    await asyncio.sleep(0.02)
+                check("connecting restores a parked model", app.asr.loads == 1
+                      and not app.asr.parked)
+
+                # Park it again mid-connection: a dictation must still decode,
+                # restoring on its own way in.
+                app.asr.park()
+                await ws.send(json.dumps({"type": "start", "id": "idle1"}))
+                await asyncio.sleep(0.2)
+                for _ in range(8):
+                    await ws.send(pcm(0.1))
+                await ws.send(json.dumps({"type": "stop", "id": "idle1"}))
+                final = None
+                while final is None:
+                    m = json.loads(await asyncio.wait_for(ws.recv(), 10))
+                    if m["type"] == "final":
+                        final = m
+                check("a dictation after a park still transcribes",
+                      bool(final["text"]) and not app.asr.parked)
+    finally:
+        app.IDLE_UNLOAD_S = saved
+        app.asr.parked = False
+
+    # IDLE_UNLOAD_S=0 must not park at all.
+    app.IDLE_UNLOAD_S, app.asr.last_used = 0, 0.0
+    try:
+        async with running_server(app.app, WS_PORT):
+            await asyncio.sleep(1.3)
+            check("BLURT_IDLE_UNLOAD_S=0 keeps the model resident", not app.asr.parked)
+    finally:
+        app.IDLE_UNLOAD_S = saved
+
+    before = app.asr.last_used
+    idle.warm_up(app.asr)
+    check("warm-up runs a decode", app.asr.last_used > before)
+
+
 SUITES = {
     "precision": suite_precision,
     "engine": suite_engine,
+    "idle": suite_idle,
     "pcm": suite_pcm,
     "gate": suite_gate,
     "native": suite_native,
